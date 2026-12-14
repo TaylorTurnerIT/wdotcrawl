@@ -9,7 +9,7 @@ import atexit
 import datetime
 import subprocess
 from wikidot import Wikidot
-from rmaint import RepoMaintainer
+from rmaint import RepoMaintainer, detect_since_time
 
 # TODO: Files.
 # TODO: Forum and comment pages.
@@ -34,6 +34,10 @@ parser.add_argument('--log-raw', action='store_true')
 parser.add_argument('--page', type=str, help='Query only this page')
 parser.add_argument('--depth', type=int, default='10000', help='Query only last N revisions')
 parser.add_argument('--revids', action='store_true', help='Store last revision ids in the repository')
+parser.add_argument('--backfill-missing', action='store_true', help='Also fetch sitemap pages missing on disk during incremental dumps')
+parser.add_argument('--backfill-depth', type=int, default=1, help='Revisions to fetch per missing-on-disk backfill page (default: 1)')
+parser.add_argument('--max-backfill', type=int, default=None, help='Maximum missing-on-disk pages to backfill in one run')
+parser.add_argument('--ignore-authors', type=str, default=None, help='Regex of git author names to ignore when computing incremental since_time')
 # Common settings
 parser.add_argument('--debug', action='store_true', help='Print debug info')
 parser.add_argument('--delay', type=int, default='200', help='Delay between consequent calls to Wikidot')
@@ -181,21 +185,22 @@ elif args.dump:
 	print("Downloading pages to "+args.dump)
 	force_dirs(args.dump)
 
-	# Detect incremental update: read last commit timestamp from existing repo
-	since_time = 0
-	if os.path.isdir(os.path.join(args.dump, '.git')):
-		result = subprocess.run(
-			['git', 'log', '-1', '--format=%at'],
-			cwd=args.dump, capture_output=True, text=True
-		)
-		if result.returncode == 0 and result.stdout.strip():
-			since_time = int(result.stdout.strip())
-			print("Incremental update, last commit: "+str(since_time))
+	# Detect incremental update: read newest non-ignored commit timestamp from existing repo
+	since_time = detect_since_time(args.dump, ignore_authors=args.ignore_authors)
+	if since_time > 0:
+		print("Incremental update, last commit: "+str(since_time))
 
 	rm = RepoMaintainer(wd, args.dump)
 	rm.debug = args.debug
 	rm.storeRevIds = args.revids
-	rm.buildRevisionList([args.page] if args.page else None, args.depth, since_time=since_time)
+	rm.buildRevisionList(
+		[args.page] if args.page else None,
+		args.depth,
+		since_time=since_time,
+		backfill_missing=args.backfill_missing,
+		backfill_depth=args.backfill_depth,
+		max_backfill=args.max_backfill,
+	)
 
 	if not rm.wrevs:
 		print("Already up to date.")

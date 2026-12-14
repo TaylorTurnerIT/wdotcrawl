@@ -2,9 +2,36 @@ import codecs
 import json
 import os
 import pickle
+import re
 import subprocess
 
 import wikidot
+
+
+def detect_since_time(dump_dir, ignore_authors=None):
+    """Return the newest Unix author timestamp in dump_dir, optionally ignoring matching authors."""
+    if not os.path.isdir(os.path.join(dump_dir, ".git")):
+        return 0
+    result = subprocess.run(
+        ["git", "log", "--format=%at\t%an"],
+        cwd=dump_dir,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return 0
+    ignore_re = re.compile(ignore_authors) if ignore_authors else None
+    newest = 0
+    for line in result.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2 or not parts[0].strip().isdigit():
+            continue
+        ts = int(parts[0].strip())
+        if ignore_re and ignore_re.search(parts[1]):
+            continue
+        if ts > newest:
+            newest = ts
+    return newest
 
 # Repository builder and maintainer
 # Contains logic for actual loading and maintaining the repository over the course of its construction.
@@ -100,7 +127,23 @@ class RepoMaintainer:
     # If there exists a cached revision list at the repository destination,
     # it is loaded and no requests are made.
     #
-    def buildRevisionList(self, pages=None, depth=10000, since_time=0):
+    def _is_missing_backfill_page(self, page_name, skip_colon_backfill=True):
+        if "/" in page_name:
+            return False
+        if skip_colon_backfill and ":" in page_name:
+            return False
+        return not os.path.isfile(os.path.join(self.path, "pages", page_name + ".txt"))
+
+    def buildRevisionList(
+        self,
+        pages=None,
+        depth=10000,
+        since_time=0,
+        backfill_missing=False,
+        backfill_depth=1,
+        max_backfill=None,
+        skip_colon_backfill=True,
+    ):
         # For incremental runs skip the cache — it belongs to a prior full dump
         if since_time == 0 and os.path.isfile(self._wrevs_path()):
             print("Loading cached revision list...")
@@ -114,33 +157,66 @@ class RepoMaintainer:
                 )
             else:
                 print("Building revision list...")
+            missing_pages = set()
             if not pages:
                 if since_time > 0:
                     print("Attempting to fetch sitemap.xml for optimization...")
-                    sitemap_pages = self.wd.get_pages_from_sitemap(since_time)
-                    if sitemap_pages is not None:
-                        pages = sitemap_pages
-                        print("Found {} changed pages from sitemap.".format(len(pages)))
+                    if backfill_missing:
+                        entries = self.wd.get_sitemap_entries()
+                        if entries is not None:
+                            changed = [
+                                name
+                                for name, ts in entries
+                                if ts is None or ts > since_time
+                            ]
+                            changed_set = set(changed)
+                            missing = [
+                                name
+                                for name, _ in entries
+                                if name not in changed_set
+                                and self._is_missing_backfill_page(
+                                    name, skip_colon_backfill=skip_colon_backfill
+                                )
+                            ]
+                            if max_backfill is not None and max_backfill >= 0:
+                                missing = missing[:max_backfill]
+                            missing_pages = set(missing)
+                            pages = sorted(changed_set | missing_pages)
+                            print(
+                                "Found {} changed and {} missing-on-disk pages from sitemap.".format(
+                                    len(changed_set), len(missing_pages)
+                                )
+                            )
+                        else:
+                            print("Sitemap unavailable, falling back to full page listing.")
+                            pages = self.wd.list_pages(10000)
                     else:
-                        print("Sitemap unavailable, falling back to full page listing.")
-                        pages = self.wd.list_pages(10000)
+                        sitemap_pages = self.wd.get_pages_from_sitemap(since_time)
+                        if sitemap_pages is not None:
+                            pages = sitemap_pages
+                            print("Found {} changed pages from sitemap.".format(len(pages)))
+                        else:
+                            print("Sitemap unavailable, falling back to full page listing.")
+                            pages = self.wd.list_pages(10000)
                 else:
                     pages = self.wd.list_pages(10000)
             self.wrevs = []
             pages_with_changes = 0
             pages_without_changes = 0
             for page in pages:
-                print("Querying page: " + page)
+                is_backfill = page in missing_pages
+                query_depth = backfill_depth if is_backfill else depth
+                print("Querying page: " + page + (" [backfill]" if is_backfill else ""))
                 page_id = self._get_page_id_cached(page)
                 print("ID: " + str(page_id))
                 if not page_id:
                     print("[WARN] Skipping page {!r}: no page ID (missing or deleted).".format(page))
                     continue
                 try:
-                    revs = self.wd.get_revisions(page_id, depth)
+                    revs = self.wd.get_revisions(page_id, query_depth)
                 except wikidot.WikidotError as exc:
                     raise wikidot.WikidotError("Page {!r}: {}".format(page, exc)) from exc
-                new_revs = [r for r in revs if r["date"] > since_time]
+                new_revs = revs if is_backfill else [r for r in revs if r["date"] > since_time]
                 if new_revs:
                     pages_with_changes += 1
                 else:

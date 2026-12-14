@@ -105,15 +105,15 @@ class Wikidot:
 			page_num += 1
 		return pages
 
-	def get_pages_from_sitemap(self, since_time):
+	def get_sitemap_entries(self):
 		try:
-			req = requests.get(self.site + '/sitemap.xml', timeout=10)
+			req = requests.get(self.site + '/sitemap.xml', timeout=30)
 			if req.status_code != 200:
 				return None
 
 			root = ET.fromstring(req.text)
 			namespace = {'ns': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
-			pages = set()
+			entries = {}
 
 			for url in root.findall('ns:url', namespace):
 				loc = url.find('ns:loc', namespace)
@@ -133,22 +133,35 @@ class Wikidot:
 					if not page_name:
 						continue
 
-					# Check lastmod against since_time
-					if lastmod is not None and lastmod.text and since_time > 0:
+					ts = None
+					if lastmod is not None and lastmod.text:
 						try:
-							dt = datetime.fromisoformat(lastmod.text)
-							if dt.timestamp() <= since_time:
-								continue  # Unchanged, skip
+							ts = datetime.fromisoformat(lastmod.text).timestamp()
 						except ValueError:
-							pass
+							ts = None
 
-					pages.add(page_name)
+					if page_name not in entries:
+						entries[page_name] = ts
+					elif ts is None or entries[page_name] is None:
+						entries[page_name] = None
+					elif ts > entries[page_name]:
+						entries[page_name] = ts
 
-			return sorted(pages)
+			return sorted(entries.items())
 		except Exception as e:
 			if self.debug:
 				print("Sitemap error: ", e)
 			return None
+
+	def get_pages_from_sitemap(self, since_time):
+		entries = self.get_sitemap_entries()
+		if entries is None:
+			return None
+		return [
+			page_name
+			for page_name, ts in entries
+			if since_time <= 0 or ts is None or ts > since_time
+		]
 
 
 	# Retrieves internal page_id by page unix_name.
